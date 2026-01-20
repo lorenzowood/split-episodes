@@ -1,0 +1,548 @@
+#!/bin/bash
+
+DRY_RUN=0
+if [ "$1" = "--dry-run" ]; then
+    DRY_RUN=1
+    shift
+fi
+
+input="$1"
+n="${2:-10}"  # number of samples
+t="${3:-10}"  # sample duration in seconds
+s="${4:-2}"   # spacing between samples
+
+if [ -z "$input" ]; then
+    echo "Usage: $0 [--dry-run] <input.mkv> [n_samples] [duration] [spacing]"
+    echo "  Defaults: n=10, duration=10s, spacing=2s"
+    exit 1
+fi
+
+base="${input%.*}"
+tmpdir="/tmp/split_episodes_$$"
+mkdir -p "$tmpdir"
+
+# Get video properties
+video_info=$(ffprobe -v error -select_streams v:0 \
+    -show_entries stream=width,height,r_frame_rate \
+    -of csv=p=0 "$input")
+width=$(echo "$video_info" | cut -d',' -f1)
+height=$(echo "$video_info" | cut -d',' -f2)
+fps_frac=$(echo "$video_info" | cut -d',' -f3)
+fps=$(echo "$fps_frac" | awk -F'/' '{if($2>0) print $1/$2; else print $1}')
+
+echo "Video: ${width}x${height} @ ${fps}fps"
+echo "Extracting $n sample signatures from opening (${t}s each, ${s}s spacing)..."
+
+# Function to generate signature via rawvideo pipe (works with MPEG2)
+generate_signature() {
+    local infile="$1"
+    local outxml="$2"
+    local duration="$3"
+
+    if [ -n "$duration" ]; then
+        ffmpeg -i "$infile" -t "$duration" -an \
+            -c:v rawvideo -pix_fmt yuv420p -f rawvideo pipe: 2>/dev/null | \
+        ffmpeg -f rawvideo -pix_fmt yuv420p -s "${width}x${height}" -r "$fps" -i pipe: \
+            -vf "signature=format=xml:filename=$outxml" -f null - 2>/dev/null
+    else
+        ffmpeg -i "$infile" -an \
+            -c:v rawvideo -pix_fmt yuv420p -f rawvideo pipe: 2>/dev/null | \
+        ffmpeg -f rawvideo -pix_fmt yuv420p -s "${width}x${height}" -r "$fps" -i pipe: \
+            -vf "signature=format=xml:filename=$outxml" -f null - 2>/dev/null
+    fi
+}
+
+# Extract samples and generate signatures
+for i in $(seq 0 $((n-1))); do
+    start=$((i * s))
+    echo "  Sample $((i+1)): ${start}s-$((start+t))s"
+
+    # Extract sample clip
+    ffmpeg -ss $start -i "$input" -t $t -c copy "$tmpdir/sample_$i.mkv" 2>/dev/null
+
+    # Generate signature for this sample
+    generate_signature "$tmpdir/sample_$i.mkv" "$tmpdir/sig_sample_$i.xml"
+done
+
+echo ""
+echo "Generating signature for entire file..."
+echo "(This may take a while for long files...)"
+generate_signature "$input" "$tmpdir/sig_full.xml"
+
+echo ""
+echo "Analysing signatures..."
+
+# Python script for signature comparison
+python3 << 'PYTHON_SCRIPT' - "$tmpdir" "$n" "$t" "$s" "$fps" "$DRY_RUN" "$input" "$base"
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+import numpy as np
+from collections import defaultdict
+
+tmpdir = sys.argv[1]
+n_samples = int(sys.argv[2])
+sample_duration = float(sys.argv[3])
+sample_spacing = float(sys.argv[4])
+fps = float(sys.argv[5])
+dry_run = sys.argv[6] == "1"
+input_file = sys.argv[7]
+base_name = sys.argv[8]
+
+def parse_signature_xml(filepath):
+    """Parse signature XML and return list of (start_time_sec, bag_of_words_vectors)"""
+    try:
+        tree = ET.parse(filepath)
+    except ET.ParseError:
+        return []
+
+    root = tree.getroot()
+    ns = {'mpeg7': 'urn:mpeg:mpeg7:schema:2001'}
+
+    segments = []
+    media_time_unit = 25  # default fps
+
+    # Find MediaTimeUnit
+    mtu = root.find('.//{urn:mpeg:mpeg7:schema:2001}MediaTimeUnit')
+    if mtu is not None and mtu.text:
+        media_time_unit = float(mtu.text)
+
+    # Find all video segments
+    for seg in root.findall('.//{urn:mpeg:mpeg7:schema:2001}VSVideoSegment'):
+        start_elem = seg.find('{urn:mpeg:mpeg7:schema:2001}MediaTimeOfSegment/{urn:mpeg:mpeg7:schema:2001}StartMediaTimeOfSegment')
+        if start_elem is None:
+            continue
+
+        start_frame = int(start_elem.text)
+        start_time = start_frame / media_time_unit
+
+        # Get all BagOfWords vectors for this segment
+        bows = []
+        for bow in seg.findall('{urn:mpeg:mpeg7:schema:2001}BagOfWords'):
+            if bow.text:
+                vec = np.array([int(x) for x in bow.text.split()], dtype=np.float32)
+                bows.append(vec)
+
+        if bows:
+            segments.append((start_time, bows))
+
+    return segments
+
+def compare_bows(bows1, bows2):
+    """Compare two lists of BagOfWords vectors, return similarity score"""
+    if not bows1 or not bows2:
+        return 0
+
+    max_sim = 0
+    for v1 in bows1:
+        for v2 in bows2:
+            if len(v1) == len(v2) and np.any(v1) and np.any(v2):
+                # Cosine similarity
+                dot = np.dot(v1, v2)
+                norm = np.linalg.norm(v1) * np.linalg.norm(v2)
+                if norm > 0:
+                    sim = dot / norm
+                    max_sim = max(max_sim, sim)
+    return max_sim
+
+def find_matches(sample_segments, full_segments, threshold=0.7):
+    """Find times in full file where sample matches"""
+    matches = []
+
+    for full_time, full_bows in full_segments:
+        best_sim = 0
+        for sample_time, sample_bows in sample_segments:
+            sim = compare_bows(sample_bows, full_bows)
+            best_sim = max(best_sim, sim)
+
+        if best_sim >= threshold:
+            matches.append((full_time, best_sim))
+
+    return matches
+
+def cluster_matches(matches, gap_threshold=5):
+    """Cluster nearby matches into single events"""
+    if not matches:
+        return []
+
+    matches = sorted(matches, key=lambda x: x[0])
+    clusters = []
+    current_cluster = [matches[0]]
+
+    for match in matches[1:]:
+        if match[0] - current_cluster[-1][0] <= gap_threshold:
+            current_cluster.append(match)
+        else:
+            # Take the best match from the cluster
+            best = max(current_cluster, key=lambda x: x[1])
+            clusters.append(best[0])
+            current_cluster = [match]
+
+    if current_cluster:
+        best = max(current_cluster, key=lambda x: x[1])
+        clusters.append(best[0])
+
+    return clusters
+
+def analyse_intervals(match_times):
+    """Calculate intervals and find if they're regular"""
+    if len(match_times) < 2:
+        return None, []
+
+    intervals = []
+    for i in range(1, len(match_times)):
+        intervals.append(match_times[i] - match_times[i-1])
+
+    if not intervals:
+        return None, intervals
+
+    mean_interval = np.mean(intervals)
+    std_interval = np.std(intervals)
+
+    # Coefficient of variation - lower is more regular
+    cv = std_interval / mean_interval if mean_interval > 0 else float('inf')
+
+    return cv, intervals
+
+# Load full file signature
+print("Loading full file signature...")
+full_segments = parse_signature_xml(f"{tmpdir}/sig_full.xml")
+print(f"  Found {len(full_segments)} segments in full file")
+
+if not full_segments:
+    print("ERROR: Could not parse full file signature")
+    sys.exit(1)
+
+# Analyse each sample
+results = []
+print("\nAnalysing samples...")
+
+for i in range(n_samples):
+    sample_segments = parse_signature_xml(f"{tmpdir}/sig_sample_{i}.xml")
+    if not sample_segments:
+        continue
+
+    # Find matches - try multiple thresholds to find the best one
+    matches = find_matches(sample_segments, full_segments, threshold=0.75)
+    match_times = cluster_matches(matches, gap_threshold=30)
+
+    if len(match_times) >= 2:
+        cv, intervals = analyse_intervals(match_times)
+        # Sample i starts at i * sample_spacing seconds into the file
+        sample_offset = i * sample_spacing
+        results.append({
+            'sample': i,
+            'matches': match_times,
+            'intervals': intervals,
+            'cv': cv,
+            'n_matches': len(match_times),
+            'offset': sample_offset
+        })
+        print(f"  Sample {i}: {len(match_times)} matches, CV={cv:.3f}, offset={sample_offset:.1f}s")
+    else:
+        print(f"  Sample {i}: {len(match_times)} matches (insufficient)")
+
+if not results:
+    print("\nNo repeating patterns found. Try adjusting parameters:")
+    print("  - Increase sample duration (t)")
+    print("  - Increase number of samples (n)")
+    print("  - Check if the file has distinct opening credits")
+    sys.exit(1)
+
+# Find best sample
+# Score based on: low CV, reasonable episode length (5-20 min), and not too many matches
+def score_result(r):
+    mean_interval = np.mean(r['intervals']) if r['intervals'] else 0
+    # Prefer episode lengths between 5-20 minutes (300-1200 seconds)
+    if 300 <= mean_interval <= 1200:
+        length_penalty = 0
+    else:
+        length_penalty = abs(mean_interval - 750) / 750  # Penalty for being far from 12.5 min
+
+    # Penalize too many matches (likely false positives)
+    match_penalty = max(0, (r['n_matches'] - 5) * 0.1)
+
+    return r['cv'] + length_penalty + match_penalty
+
+best = min(results, key=score_result)
+
+print(f"\n{'='*60}")
+print(f"Best match: Sample {best['sample']}")
+print(f"  Matches at: {[f'{t:.1f}s' for t in best['matches']]}")
+print(f"  Intervals: {[f'{i:.1f}s' for i in best['intervals']]}")
+print(f"  Regularity (CV): {best['cv']:.3f} (lower = more regular)")
+
+# Calculate episode boundaries
+match_times = best['matches']
+sample_offset = best['offset']
+n_episodes = len(match_times)
+mean_interval = np.mean(best['intervals']) if best['intervals'] else 0
+
+print(f"\n{'='*60}")
+print(f"Detected {n_episodes} episodes")
+print(f"Average episode length: {mean_interval:.1f}s ({mean_interval/60:.1f} min)")
+print(f"Applying offset correction: -{sample_offset:.1f}s")
+
+# Determine split points
+# Subtract sample_offset from each match time to get actual episode start
+# (since the sample was taken from sample_offset seconds into the credits)
+approx_boundaries = []
+for i, match_time in enumerate(match_times):
+    start = max(0, match_time - sample_offset)  # Clamp to 0
+    approx_boundaries.append(start)
+
+# Add estimated end for last episode
+last_end = approx_boundaries[-1] + mean_interval
+approx_boundaries.append(last_end)
+
+print(f"\nApproximate boundaries: {[f'{t:.1f}s' for t in approx_boundaries]}")
+
+# Scene detection to refine boundaries
+import subprocess
+import re
+
+def find_scene_changes(input_file, start_time, duration=6):
+    """Find scene changes in a window starting at start_time"""
+    cmd = [
+        'ffmpeg', '-ss', str(start_time), '-i', input_file,
+        '-t', str(duration), '-an',
+        '-vf', "select='gt(scene,0.3)',showinfo",
+        '-f', 'null', '-'
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+
+    # Parse showinfo output for pts_time
+    scenes = []
+    for line in result.stderr.split('\n'):
+        if 'pts_time:' in line:
+            match = re.search(r'pts_time:\s*([\d.]+)', line)
+            if match:
+                # pts_time is relative to -ss, so add start_time
+                scenes.append(start_time + float(match.group(1)))
+    return scenes
+
+print("\nRefining boundaries with scene detection...")
+refined_boundaries = [0]  # First episode always starts at 0
+
+frame_duration = 1.0 / fps  # Duration of one frame
+
+for i, approx_time in enumerate(approx_boundaries[1:-1], 1):
+    # Search in a window around the approximate boundary
+    window = 3  # seconds each side
+    search_start = max(0, approx_time - window)
+    scenes = find_scene_changes(input_file, search_start, window * 2)
+
+    if scenes:
+        # Find scene change closest to our approximate time
+        closest = min(scenes, key=lambda t: abs(t - approx_time))
+        # Subtract one frame - scene detection reports the NEW frame, we want to end on the OLD frame
+        adjusted = closest - frame_duration
+        print(f"  Boundary {i}: {approx_time:.2f}s -> {adjusted:.2f}s (scene change minus 1 frame)")
+        refined_boundaries.append(adjusted)
+    else:
+        print(f"  Boundary {i}: {approx_time:.2f}s (no scene change found, keeping)")
+        refined_boundaries.append(approx_time)
+
+# Add end boundary (last episode end)
+refined_boundaries.append(approx_boundaries[-1])
+
+# Build episodes from refined boundaries
+episodes = []
+for i in range(len(refined_boundaries) - 1):
+    episodes.append((refined_boundaries[i], refined_boundaries[i + 1]))
+
+print("\nEpisode boundaries:")
+for i, (start, end) in enumerate(episodes):
+    print(f"  Episode {i+1}: {start:.1f}s - {end:.1f}s ({(end-start)/60:.1f} min)")
+
+# Output for bash script
+print(f"\n__SPLIT_DATA__")
+for i, (start, end) in enumerate(episodes):
+    print(f"{i+1}|{start:.2f}|{end:.2f}")
+
+PYTHON_SCRIPT
+
+# Parse Python output and perform splitting if not dry-run
+if [ "$DRY_RUN" = "0" ]; then
+    echo ""
+    echo "Splitting file..."
+
+    # Re-run Python to get just the split data (write to file to avoid heredoc parsing issues)
+    python3 << 'PYTHON_SCRIPT2' - "$tmpdir" "$n" "$t" "$s" "$fps" "$DRY_RUN" "$input" "$base" > "$tmpdir/split_data.txt"
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+import numpy as np
+
+tmpdir = sys.argv[1]
+n_samples = int(sys.argv[2])
+sample_duration = float(sys.argv[3])
+sample_spacing = float(sys.argv[4])
+fps = float(sys.argv[5])
+
+def parse_signature_xml(filepath):
+    try:
+        tree = ET.parse(filepath)
+    except ET.ParseError:
+        return []
+    root = tree.getroot()
+    segments = []
+    media_time_unit = 25
+    mtu = root.find('.//{urn:mpeg:mpeg7:schema:2001}MediaTimeUnit')
+    if mtu is not None and mtu.text:
+        media_time_unit = float(mtu.text)
+    for seg in root.findall('.//{urn:mpeg:mpeg7:schema:2001}VSVideoSegment'):
+        start_elem = seg.find('{urn:mpeg:mpeg7:schema:2001}MediaTimeOfSegment/{urn:mpeg:mpeg7:schema:2001}StartMediaTimeOfSegment')
+        if start_elem is None:
+            continue
+        start_frame = int(start_elem.text)
+        start_time = start_frame / media_time_unit
+        bows = []
+        for bow in seg.findall('{urn:mpeg:mpeg7:schema:2001}BagOfWords'):
+            if bow.text:
+                vec = np.array([int(x) for x in bow.text.split()], dtype=np.float32)
+                bows.append(vec)
+        if bows:
+            segments.append((start_time, bows))
+    return segments
+
+def compare_bows(bows1, bows2):
+    if not bows1 or not bows2:
+        return 0
+    max_sim = 0
+    for v1 in bows1:
+        for v2 in bows2:
+            if len(v1) == len(v2) and np.any(v1) and np.any(v2):
+                dot = np.dot(v1, v2)
+                norm = np.linalg.norm(v1) * np.linalg.norm(v2)
+                if norm > 0:
+                    max_sim = max(max_sim, dot / norm)
+    return max_sim
+
+def find_matches(sample_segments, full_segments, threshold=0.7):
+    matches = []
+    for full_time, full_bows in full_segments:
+        best_sim = 0
+        for sample_time, sample_bows in sample_segments:
+            sim = compare_bows(sample_bows, full_bows)
+            best_sim = max(best_sim, sim)
+        if best_sim >= threshold:
+            matches.append((full_time, best_sim))
+    return matches
+
+def cluster_matches(matches, gap_threshold=5):
+    if not matches:
+        return []
+    matches = sorted(matches, key=lambda x: x[0])
+    clusters = []
+    current_cluster = [matches[0]]
+    for match in matches[1:]:
+        if match[0] - current_cluster[-1][0] <= gap_threshold:
+            current_cluster.append(match)
+        else:
+            best = max(current_cluster, key=lambda x: x[1])
+            clusters.append(best[0])
+            current_cluster = [match]
+    if current_cluster:
+        best = max(current_cluster, key=lambda x: x[1])
+        clusters.append(best[0])
+    return clusters
+
+def analyse_intervals(match_times):
+    if len(match_times) < 2:
+        return None, []
+    intervals = [match_times[i] - match_times[i-1] for i in range(1, len(match_times))]
+    mean_interval = np.mean(intervals)
+    std_interval = np.std(intervals)
+    cv = std_interval / mean_interval if mean_interval > 0 else float('inf')
+    return cv, intervals
+
+full_segments = parse_signature_xml(f"{tmpdir}/sig_full.xml")
+results = []
+for i in range(n_samples):
+    sample_segments = parse_signature_xml(f"{tmpdir}/sig_sample_{i}.xml")
+    if not sample_segments:
+        continue
+    matches = find_matches(sample_segments, full_segments, threshold=0.75)
+    match_times = cluster_matches(matches, gap_threshold=30)
+    if len(match_times) >= 2:
+        cv, intervals = analyse_intervals(match_times)
+        sample_offset = i * sample_spacing
+        results.append({'sample': i, 'matches': match_times, 'intervals': intervals, 'cv': cv, 'n_matches': len(match_times), 'offset': sample_offset})
+
+if results:
+    import subprocess
+    import re
+
+    def find_scene_changes(input_file, start_time, duration=6):
+        """Find scene changes in a window starting at start_time"""
+        cmd = [
+            'ffmpeg', '-ss', str(start_time), '-i', input_file,
+            '-t', str(duration), '-an',
+            '-vf', "select='gt(scene,0.3)',showinfo",
+            '-f', 'null', '-'
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        scenes = []
+        for line in result.stderr.split('\n'):
+            if 'pts_time:' in line:
+                match = re.search(r'pts_time:\s*([\d.]+)', line)
+                if match:
+                    scenes.append(start_time + float(match.group(1)))
+        return scenes
+
+    best = min(results, key=lambda x: (x['cv'] if x['n_matches'] >= 2 else float('inf')))
+    match_times = best['matches']
+    sample_offset = best['offset']
+    mean_interval = np.mean(best['intervals']) if best['intervals'] else 0
+
+    # Calculate approximate boundaries
+    approx_boundaries = [max(0, mt - sample_offset) for mt in match_times]
+    approx_boundaries.append(approx_boundaries[-1] + mean_interval)
+
+    # Refine with scene detection
+    refined_boundaries = [0]
+    input_file = sys.argv[7]  # input file path
+    frame_duration = 1.0 / float(sys.argv[5])  # fps is argv[5]
+
+    for approx_time in approx_boundaries[1:-1]:
+        window = 3
+        search_start = max(0, approx_time - window)
+        scenes = find_scene_changes(input_file, search_start, window * 2)
+        if scenes:
+            closest = min(scenes, key=lambda t: abs(t - approx_time))
+            # Subtract one frame - scene detection reports the NEW frame
+            refined_boundaries.append(closest - frame_duration)
+        else:
+            refined_boundaries.append(approx_time)
+
+    refined_boundaries.append(approx_boundaries[-1])
+
+    # Output episodes
+    for i in range(len(refined_boundaries) - 1):
+        start = refined_boundaries[i]
+        end = refined_boundaries[i + 1]
+        print(f"{i+1}|{start:.2f}|{end:.2f}")
+PYTHON_SCRIPT2
+
+    # Split the file - process each line explicitly
+    n_lines=$(wc -l < "$tmpdir/split_data.txt")
+    for i in $(seq 1 $n_lines); do
+        line=$(sed -n "${i}p" "$tmpdir/split_data.txt")
+        [ -z "$line" ] && continue
+        ep_num="$(echo "$line" | cut -d'|' -f1)"
+        start="$(echo "$line" | cut -d'|' -f2)"
+        end="$(echo "$line" | cut -d'|' -f3)"
+        [ -z "$ep_num" ] && continue
+        padded=$(printf '%02d' "$ep_num")
+        output="${base}_ep${padded}.mkv"
+        echo "  Creating $output (${start}s - ${end}s)"
+        ffmpeg -i "$input" -ss "$start" -to "$end" -c copy "$output" -y 2>/dev/null
+    done
+
+    echo ""
+    echo "Done!"
+fi
+
+# Cleanup
+rm -rf "$tmpdir"

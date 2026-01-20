@@ -1,0 +1,13 @@
+# Private notes and test files
+private-notes/
+
+# Temporary files
+*.tmp
+/tmp/
+
+# macOS
+.DS_Store
+
+# Editor files
+*.swp
+*~
